@@ -35,12 +35,8 @@ class Command(BaseCommand):
         queryset = Account.objects.filter(pk__in=Leg.objects.values("account"))
         if options["check"]:
             problems = []
-            for account in queryset.all():
-                for (
-                    currency,
-                    effective_value,
-                    correct_value,
-                ) in account.check_running_totals():
+            for account, faulty_values in queryset.check_running_totals():
+                for currency, effective_value, correct_value in faulty_values:
                     problems.append(
                         f"Account {account.name} has faulty running total for {currency} "
                         f"(effective {effective_value}, should be {correct_value})"
