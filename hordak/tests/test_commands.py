@@ -184,6 +184,55 @@ class RecalculateRunningTotalsTestCase(DataProvider, DbTransactionTestCase):
         self.assertIn("effective", ret_val)
         self.assertIn("should be", ret_val)
 
+    def test_check_mismatch_message_lists_every_faulty_currency(self):
+        account1 = self.account(currencies=["EUR", "USD"])
+        account2 = self.account(type=Account.TYPES.asset, currencies=["EUR", "USD"])
+        account3 = self.account(currencies=["EUR", "USD"])
+        for currency in ("EUR", "USD"):
+            with db_transaction.atomic():
+                transaction = Transaction.objects.create()
+                Leg.objects.create(
+                    transaction=transaction,
+                    account=account1,
+                    amount=Money(100, currency),
+                )
+                Leg.objects.create(
+                    transaction=transaction,
+                    account=account2,
+                    amount=Money(-100, currency),
+                )
+        call_command("recalculate_running_totals")
+        account1.running_totals.filter(currency="USD").update(balance=Money(90, "USD"))
+        account2.running_totals.update(balance=Money(1, "EUR"))
+        account2.running_totals.filter(currency="USD").update(balance=Money(1, "USD"))
+        account3.running_totals.create(
+            currency="EUR", balance=Money(5, "EUR"), includes_leg_id=0
+        )
+
+        with self.assertRaises(CommandError) as raised:
+            call_command("recalculate_running_totals", "--check")
+
+        old_command_lines = [
+            f"Account {account.name} has faulty running total for {currency} "
+            f"(effective {effective_value}, should be {correct_value})"
+            for account in Account.objects.filter(pk__in=Leg.objects.values("account"))
+            for currency, effective_value, correct_value in (
+                account.check_running_totals()
+            )
+        ]
+        self.assertEqual(
+            str(raised.exception),
+            "Running totals are INCORRECT: \n\n" + "\n".join(old_command_lines),
+        )
+        self.assertEqual(
+            [line.split(" (")[0] for line in old_command_lines],
+            [
+                "Account Account 1 has faulty running total for USD",
+                "Account Account 2 has faulty running total for EUR",
+                "Account Account 2 has faulty running total for USD",
+            ],
+        )
+
     def test_rebuild_does_not_report_incorrect(self):
         account1 = self.account()
         account2 = self.account()
