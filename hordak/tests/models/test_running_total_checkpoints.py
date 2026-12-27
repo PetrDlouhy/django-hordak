@@ -1016,6 +1016,45 @@ class LatestCheckpointsTests(DataProvider, TestCase):
                 self.assertEqual(from_db.call_count, 2)
                 self.assertEqual(len(queries), 3)
 
+    def test_simple_balance_reads_one_checkpoint_per_currency(self):
+        account = self.account(currencies=["EUR", "USD"])
+        other = self.account(currencies=["EUR", "USD"])
+
+        def transfer(amount, currency):
+            with db_transaction.atomic():
+                txn = Transaction.objects.create()
+                Leg.objects.create(
+                    transaction=txn, account=account, amount=Money(amount, currency)
+                )
+                Leg.objects.create(
+                    transaction=txn, account=other, amount=Money(-amount, currency)
+                )
+
+        for amount in range(1, 21):
+            transfer(amount, "EUR")
+            transfer(amount * 2, "USD")
+            account.advance_checkpoint()
+        transfer(7, "EUR")
+        transfer(9, "USD")
+        self.assertGreaterEqual(account.running_totals.count(), 40)
+
+        with patch.object(
+            RunningTotal, "from_db", wraps=RunningTotal.from_db
+        ) as from_db:
+            balance = account.simple_balance()
+
+        self.assertEqual(balance, account._simple_balance_full_sum())
+        self.assertEqual(
+            sorted((str(m.currency), m.amount) for m in balance.monies()),
+            sorted(
+                (str(m.currency), m.amount)
+                for m in (
+                    Balance([Money(217, "EUR"), Money(429, "USD")]) * account.sign
+                ).monies()
+            ),
+        )
+        self.assertEqual(from_db.call_count, 2)
+
     def test_returns_the_newest_checkpoint_of_each_currency(self):
         account = self.account(currencies=["EUR", "USD"])
         other = self.account(currencies=["EUR", "GBP"])
