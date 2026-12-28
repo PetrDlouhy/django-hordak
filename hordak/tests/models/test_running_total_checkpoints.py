@@ -803,6 +803,176 @@ class CheckRunningTotalsTests(DataProvider, TestCase):
         self.assertEqual(new_rt.balance, Money(100, "EUR"))
 
 
+class BulkCheckRunningTotalsTests(DataProvider, TestCase):
+    """AccountQuerySet.check_running_totals() against the per-account check."""
+
+    def transfer(self, from_account, to_account, amount):
+        with db_transaction.atomic():
+            txn = Transaction.objects.create()
+            Leg.objects.create(transaction=txn, account=from_account, amount=amount)
+            Leg.objects.create(transaction=txn, account=to_account, amount=-amount)
+
+    def assertSameAsPerAccountCheck(self, expected_faulty_accounts):
+        per_account = [
+            (account, faulty)
+            for account in Account.objects.all()
+            for faulty in [account.check_running_totals()]
+            if faulty
+        ]
+        bulk = Account.objects.check_running_totals()
+        self.assertEqual(bulk, per_account)
+        self.assertEqual([account for account, _ in bulk], expected_faulty_accounts)
+        return bulk
+
+    def test_correct_totals(self):
+        account1 = self.account()
+        account2 = self.account()
+        self.transfer(account1, account2, Money(10, "EUR"))
+        account1.rebuild_running_totals()
+        account2.rebuild_running_totals()
+        self.transfer(account1, account2, Money(5, "EUR"))
+
+        self.assertSameAsPerAccountCheck([])
+
+    def test_faulty_total_with_delta_legs_and_both_signs(self):
+        income = self.account(type=Account.TYPES.income)
+        asset = self.account(type=Account.TYPES.asset)
+        self.transfer(income, asset, Money(10, "EUR"))
+        income.rebuild_running_totals()
+        asset.rebuild_running_totals()
+        self.transfer(income, asset, Money(5, "EUR"))
+        income.running_totals.update(balance=Money(999, "EUR"))
+        asset.running_totals.update(balance=Money(7, "EUR"))
+
+        bulk = self.assertSameAsPerAccountCheck([income, asset])
+        self.assertEqual(
+            bulk,
+            [
+                (income, [("EUR", Money(1004, "EUR"), Money(15, "EUR"))]),
+                (asset, [("EUR", Money(12, "EUR"), Money(15, "EUR"))]),
+            ],
+        )
+
+    def test_only_the_faulty_currency_is_reported(self):
+        account1 = self.account(currencies=["EUR", "USD"])
+        account2 = self.account(currencies=["EUR", "USD"])
+        self.transfer(account1, account2, Money(10, "EUR"))
+        self.transfer(account1, account2, Money(20, "USD"))
+        account1.rebuild_running_totals()
+        account1.running_totals.filter(currency="USD").update(balance=Money(21, "USD"))
+
+        bulk = self.assertSameAsPerAccountCheck([account1])
+        self.assertEqual(
+            bulk, [(account1, [("USD", Money(21, "USD"), Money(20, "USD"))])]
+        )
+
+    def test_checkpoint_of_a_currency_without_legs(self):
+        account1 = self.account(currencies=["EUR", "USD"])
+        account2 = self.account()
+        self.transfer(account1, account2, Money(10, "EUR"))
+        account1.rebuild_running_totals()
+        account1.running_totals.filter(currency="USD").update(balance=Money(3, "USD"))
+
+        bulk = self.assertSameAsPerAccountCheck([account1])
+        self.assertEqual(
+            bulk, [(account1, [("USD", Money(3, "USD"), Money(0, "USD"))])]
+        )
+
+    def test_checkpoint_beyond_the_last_leg_is_not_read(self):
+        account1 = self.account()
+        account2 = self.account()
+        self.transfer(account1, account2, Money(10, "EUR"))
+        account1.rebuild_running_totals()
+        RunningTotal.objects.create(
+            account=account1,
+            currency="EUR",
+            balance=Money(999, "EUR"),
+            includes_leg_id=Leg.objects.order_by("-id").first().id + 100,
+        )
+
+        self.assertSameAsPerAccountCheck([])
+
+    def test_faulty_checkpoint_behind_one_beyond_the_last_leg(self):
+        account1 = self.account()
+        account2 = self.account()
+        self.transfer(account1, account2, Money(10, "EUR"))
+        account1.rebuild_running_totals()
+        account1.running_totals.update(balance=Money(11, "EUR"))
+        RunningTotal.objects.create(
+            account=account1,
+            currency="EUR",
+            balance=Money(10, "EUR"),
+            includes_leg_id=Leg.objects.order_by("-id").first().id + 100,
+        )
+
+        self.assertSameAsPerAccountCheck([account1])
+
+    def test_checkpoint_newer_than_the_older_faulty_one_wins(self):
+        account1 = self.account()
+        account2 = self.account()
+        self.transfer(account1, account2, Money(10, "EUR"))
+        account1.rebuild_running_totals()
+        account1.running_totals.update(balance=Money(11, "EUR"))
+        self.transfer(account1, account2, Money(5, "EUR"))
+        account1.rebuild_running_totals(keep_history=True)
+
+        self.assertSameAsPerAccountCheck([])
+
+    def test_account_without_legs(self):
+        account1 = self.account()
+        account2 = self.account()
+        RunningTotal.objects.create(
+            account=account1,
+            currency="EUR",
+            balance=Money(5, "EUR"),
+            includes_leg_id=0,
+        )
+        RunningTotal.objects.create(
+            account=account2,
+            currency="EUR",
+            balance=Money(5, "EUR"),
+            includes_leg_id=1,
+        )
+
+        self.assertSameAsPerAccountCheck([account1])
+
+    def test_correct_checkpoints_sharing_the_newest_leg_id(self):
+        account1 = self.account()
+        account2 = self.account()
+        self.transfer(account1, account2, Money(10, "EUR"))
+        account1.rebuild_running_totals()
+        account1.rebuild_running_totals(keep_history=True)
+
+        self.assertEqual(account1.running_totals.filter(currency="EUR").count(), 2)
+        self.assertSameAsPerAccountCheck([])
+
+    def test_only_accounts_of_the_queryset_are_reported(self):
+        account1 = self.account()
+        account2 = self.account()
+        self.transfer(account1, account2, Money(10, "EUR"))
+        account1.rebuild_running_totals()
+        account2.rebuild_running_totals()
+        RunningTotal.objects.update(balance=Money(1, "EUR"))
+
+        bulk = Account.objects.filter(pk=account2.pk).check_running_totals()
+
+        self.assertEqual(bulk, [(account2, account2.check_running_totals())])
+
+    def test_query_count_does_not_grow_with_accounts(self):
+        def check_queries(account_pairs):
+            for _ in range(account_pairs):
+                account1 = self.account()
+                account2 = self.account()
+                self.transfer(account1, account2, Money(10, "EUR"))
+                account1.rebuild_running_totals()
+                account2.rebuild_running_totals()
+            with CaptureQueriesContext(connection) as queries:
+                self.assertEqual(Account.objects.check_running_totals(), [])
+            return len(queries)
+
+        self.assertEqual(check_queries(1), check_queries(5))
+
+
 class SafeCutoffBackendTests(DataProvider, TestCase):
     def test_non_postgresql_backends_fall_back_to_the_unguarded_cutoff(self):
         account = self.account()

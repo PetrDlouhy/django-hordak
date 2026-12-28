@@ -67,6 +67,91 @@ class AccountQuerySet(models.QuerySet):
     def net_balance(self, raw=False):
         return sum((account.balance(raw) for account in self), Balance())
 
+    def check_running_totals(self):
+        """Run :meth:`Account.check_running_totals` for these accounts.
+
+        Returns ``[(account, faulty_values), ...]`` for the accounts with faulty
+        values, in queryset order. One aggregate pass over all legs finds the
+        accounts whose newest checkpoints may be wrong; only those are checked
+        one by one, so the result, the warnings and the values are the
+        per-account ones.
+        """
+        suspect_ids = _running_total_suspect_account_ids(
+            connections[self.db], dict(self.values_list("pk", "type"))
+        )
+        results = []
+        for account in self.filter(pk__in=suspect_ids):
+            faulty_values = account.check_running_totals()
+            if faulty_values:
+                results.append((account, faulty_values))
+        return results
+
+
+def _running_total_suspect_account_ids(conn, account_types):
+    """Accounts whose newest checkpoint does not match the sum of their legs.
+
+    Also returns accounts this pass cannot decide like the per-account check
+    would: several rows share the newest ``includes_leg_id``, the newest one
+    lies beyond the account's last leg, or it has no usable balance.
+    """
+    leg_table = conn.ops.quote_name(Leg._meta.db_table)
+    rt_table = conn.ops.quote_name(RunningTotal._meta.db_table)
+    newest = (
+        f"SELECT account_id, currency, MAX(includes_leg_id) AS includes_leg_id "
+        f"FROM {rt_table} GROUP BY account_id, currency"
+    )
+    with conn.cursor() as cursor:
+        cursor.execute(
+            f"SELECT leg.account_id, leg.amount_currency, MAX(leg.id), "
+            f"SUM(leg.amount), "
+            f"SUM(CASE WHEN leg.id > newest.includes_leg_id THEN leg.amount END), "
+            f"MAX(newest.includes_leg_id) "
+            f"FROM {leg_table} leg LEFT JOIN ({newest}) newest "
+            f"ON newest.account_id = leg.account_id "
+            f"AND newest.currency = leg.amount_currency "
+            f"GROUP BY leg.account_id, leg.amount_currency"
+        )
+        sums = {}
+        last_leg_ids = {}
+        for account_id, currency, max_id, total, delta, newest_id in cursor:
+            sums[account_id, currency] = (total, delta or 0, newest_id)
+            last_leg_ids[account_id] = max(last_leg_ids.get(account_id, 0), max_id)
+
+        cursor.execute(
+            f"SELECT rt.account_id, rt.currency, rt.includes_leg_id, rt.balance, "
+            f"rt.balance_currency "
+            f"FROM {rt_table} rt JOIN ({newest}) newest "
+            f"ON newest.account_id = rt.account_id "
+            f"AND newest.currency = rt.currency "
+            f"AND newest.includes_leg_id = rt.includes_leg_id"
+        )
+        checkpoints = {}
+        for account_id, currency, includes_leg_id, *balance in cursor:
+            checkpoints.setdefault((account_id, currency), []).append(
+                (includes_leg_id, *balance)
+            )
+
+    suspects = set()
+    for (account_id, currency), rows in checkpoints.items():
+        if account_id not in account_types:
+            continue
+        includes_leg_id, balance, balance_currency = rows[0]
+        total, delta, newest_id = sums.get(
+            (account_id, currency), (0, 0, includes_leg_id)
+        )
+        sign = Account.sign_of_type(account_types[account_id])
+        if (
+            len(rows) > 1
+            or includes_leg_id > last_leg_ids.get(account_id, 0)
+            # a checkpoint written between the two reads
+            or newest_id != includes_leg_id
+            or balance is None
+            or balance_currency != currency
+            or balance + delta * sign != total * sign
+        ):
+            suspects.add(account_id)
+    return suspects
+
 
 class AccountManager(TreeManager):
     def get_by_natural_key(self, uuid):
@@ -305,7 +390,12 @@ class Account(MPTTModel):
         Further details here: https://en.wikipedia.org/wiki/Debits_and_credits
 
         """
-        return -1 if self.type in (Account.TYPES.asset, Account.TYPES.expense) else 1
+        return self.sign_of_type(self.type)
+
+    @staticmethod
+    def sign_of_type(account_type):
+        """:attr:`sign` of an account of this type"""
+        return -1 if account_type in (Account.TYPES.asset, Account.TYPES.expense) else 1
 
     def balance(self, as_of=None, raw=False, leg_query=None, **kwargs):
         """Get the balance for this account, including child accounts
